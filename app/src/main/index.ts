@@ -71,13 +71,18 @@ function devScreenshot(w: BrowserWindow) {
   if (!file) return
   w.webContents.once('did-finish-load', () => {
     const open = process.env.NARRATE_OPEN
-    if (open) w.webContents.send('dev:open', open)
+    if (open) setTimeout(() => w.webContents.send('dev:open', open), 1500)   // after the page's listener is up
     setTimeout(async () => {
       for (let attempt = 1; attempt <= 4; attempt++) {
         try {
           if (w.isVisible()) w.focus()
           // NARRATE_SCREENSHOT_JS: a snippet run in the page first (drive the UI into a state worth checking).
+          // NARRATE_CAPTURE_DIR: also save a frame every ~80 ms while the snippet runs (demo clips at the window's 2x size)
+          let rec: NodeJS.Timeout | null = null, n = 0
+          const capDir = process.env.NARRATE_CAPTURE_DIR
+          if (capDir && attempt === 1) { let busy = false; rec = setInterval(async () => { if (busy) return; busy = true; try { const im = await w.webContents.capturePage(); await writeFile(join(capDir, `f${String(n++).padStart(5, '0')}-${Date.now()}.png`), im.toPNG()) } catch { /* skip frame */ } busy = false }, 80) }
           if (process.env.NARRATE_SCREENSHOT_JS && attempt === 1) { const r = await w.webContents.executeJavaScript(process.env.NARRATE_SCREENSHOT_JS); if (r) console.log('[dev] js:', r); await new Promise((r) => setTimeout(r, 900)) }
+          if (rec) clearInterval(rec)
           const img = await w.webContents.capturePage()
           await writeFile(file, img.toPNG())
           console.log('[dev] screenshot written', file)
