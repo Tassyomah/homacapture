@@ -26,11 +26,13 @@ type Track = { key: string; kind: HomapodTrack['kind']; sid: string | null; mime
 
 export function guestLink(room: string, guest: string) {
   const q = new URLSearchParams({ room }); q.set('webcam', ''); q.set('quality', '0')
+  // guests see each other sharp: VDO.Ninja caps what each person receives in a room at 500 kbps by default (2026-12-19)
+  q.set('totalroombitrate', '6000')
   if (guest.trim()) q.set('label', guest.trim())
   return `${VDO}?${q.toString().replace(/=(&|$)/g, '$1').replace(/\+/g, '%20')}`
 }
 export function hostLink(room: string, host: string) {
-  const q = new URLSearchParams({ room, push: HOST_SID }); q.set('webcam', ''); q.set('quality', '0'); q.set('label', host || 'Host')
+  const q = new URLSearchParams({ room, push: HOST_SID }); q.set('webcam', ''); q.set('quality', '0'); q.set('totalroombitrate', '6000'); q.set('label', host || 'Host')
   return `${VDO}?${q.toString().replace(/=(&|$)/g, '$1').replace(/\+/g, '%20')}`
 }
 const sceneLink = (room: string) => `${VDO}?scene=0&room=${encodeURIComponent(room)}&videobitrate=12000&audiobitrate=256&cleanoutput`
