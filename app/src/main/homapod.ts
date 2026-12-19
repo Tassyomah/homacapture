@@ -75,6 +75,7 @@ export function registerHomapod(deps: {
   const test = !!process.env.NARRATE_TEST_HOMAPOD
 
   const status = (): HomapodStatus => ({ phase, room, mode, guests, since: startedAt || null, dir, message, saved, auto: autoRecord, hostInCall,
+    stalled: phase === 'recording' && Date.now() - lastData > 6000,
     guestLink: room ? guestLink(room, guestName) : '', hostLink: room ? hostLink(room, hostName) : '',
     tracks: [...tracks.values()].map((t) => ({ key: t.key, kind: t.kind, label: t.sid ? labels[t.sid] ?? t.sid : t.kind === 'host-mic' ? 'Your mic' : 'Your camera', bytes: t.bytes })) })
   const send = () => { const st = status(); deps.main()?.webContents.send('homapod:status', st); if (bar && !bar.isDestroyed()) bar.webContents.send('homapod:status', st) }
@@ -122,7 +123,24 @@ export function registerHomapod(deps: {
     recWin.webContents.setAudioMuted(true)
     recWin.webContents.on('will-prevent-unload', (e) => e.preventDefault())   // VDO.Ninja's "leave this page?" guard must never block quitting   // records the guests' sound, never plays it out of the speakers
     recWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
-    recWin.on('closed', () => { recWin = null })
+    const me = recWin
+    recWin.on('closed', () => { if (recWin === me) recWin = null })   // only forget the window that closed, never its replacement
+    // The recorder crashed (2026-12-19, 14 min into her first batch): files so far are kept, a fresh recorder joins the
+    // room again and recording carries on into the next part of the same HomaPod. A few seconds are lost at most.
+    recWin.webContents.on('render-process-gone', (_e, d) => {
+      console.log('[homapod] recorder gone:', d.reason)
+      const crashed = recWin; recWin = null
+      if (poll) { clearInterval(poll); poll = null }
+      for (const t of tracks.values()) { if (!t.t1) t.t1 = Date.now(); t.out.end() }
+      setTimeout(() => crashed?.destroy(), 0)
+      if (phase !== 'recording' || !liveOpts) return
+      message = 'The recorder restarted after a hiccup. Recording carries on.'; send()
+      void (async () => {
+        await connect()
+        ;(recWin as BrowserWindow | null)?.webContents.send('homapod:start', { hostSid: HOST_SID, ...liveOpts })
+        send()
+      })()
+    })
     await recWin.loadURL(sceneLink(room))
     poll = setInterval(async () => {
       if (!recWin || recWin.isDestroyed()) return
@@ -191,25 +209,29 @@ export function registerHomapod(deps: {
   // Quitting never cuts a HomaPod off (2026-12-19: a quit mid-recording left 6 minutes unsaved): while it records or
   // saves, Quit is refused with a message; otherwise the call windows close so Quit goes through.
   app.on('before-quit', (e) => {
-    if (phase === 'recording' || phase === 'saving') {
+    if (phase === 'recording' || phase === 'saving' || savingJobs > 0) {
       e.preventDefault()
       const w = deps.main()
-      if (!test) void dialog.showMessageBox(w ?? (undefined as unknown as BrowserWindow), { type: 'warning', buttons: ['OK'], message: phase === 'recording' ? 'A HomaPod is recording.' : 'A HomaPod is saving.',
+      if (!test) void dialog.showMessageBox(w ?? (undefined as unknown as BrowserWindow), { type: 'warning', buttons: ['OK'], message: phase === 'recording' ? 'A HomaPod is recording.' : 'A HomaPod is still saving.',
         detail: phase === 'recording' ? 'Press Stop on the card first. HomaCapture quits once it has saved.' : 'HomaCapture will quit by itself once it has saved.' })
-      if (phase === 'saving') quitAfterSave = true
+      if (phase !== 'recording') quitAfterSave = true
       return
     }
     if (poll) clearInterval(poll); recWin?.destroy(); callWin?.destroy(); bar?.destroy()
   })
   ipcMain.handle('homapod:options', (_e, o: RecOpts & { auto: boolean }) => { recOpts = { micLabel: o.micLabel, camLabel: o.camLabel, headphones: o.headphones }; autoRecord = o.auto; send(); return status() })
   ipcMain.handle('homapod:record', async (_e, o: RecOpts) => { autoStarted = false; return startRecording(o) })
+  const renamed = new Map<string, string>()   // recorder's name → this recording's file name, after a restart
+  let liveOpts: RecOpts | null = null   // the options of the recording in progress, to pick it up again after a crash
+  let lastData = 0                       // when the last piece of video/sound arrived
   async function startRecording(o: RecOpts) {
     if (phase === 'recording' || phase === 'saving') return status()
+    liveOpts = o; lastData = Date.now()
     if (!recWin) await connect()
     const stamp = new Date().toISOString().replace(/[:T]/g, '-').slice(0, 16)
     dir = join(deps.recordings, `homapod-${room}-${stamp}`)
     mkdirSync(join(dir, 'homapod', 'raw'), { recursive: true })
-    tracks = new Map(); startedAt = Date.now(); phase = 'recording'; message = null; saved = null
+    tracks = new Map(); renamed.clear(); startedAt = Date.now(); phase = 'recording'; message = null; saved = null
     // the Mac must not sleep mid-call (a sleeping Mac stops the camera and the call)
     if (awake === null) awake = powerSaveBlocker.start('prevent-display-sleep')
     // space: warn under 20 GB free; under 3 GB it stops and saves by itself, so nothing is lost to a full disk
@@ -227,20 +249,26 @@ export function registerHomapod(deps: {
   ipcMain.on('homapod:track', (e, m: Omit<Track, 'raw' | 'out' | 'bytes' | 't1'>) => {
     if (!fromRec(e) || !dir) return
     const ext = m.mime.startsWith('video/mp4') ? '.mp4' : '.webm'
-    const raw = join(dir, 'homapod', 'raw', m.key + ext)
-    tracks.set(m.key, { ...m, t1: null, raw, out: createWriteStream(raw), bytes: 0 })
+    // after a crash the recorder starts over with the same names: those become the next part, never overwrite the first
+    let key = m.key; for (let n = 2; tracks.has(key); n++) key = `${m.key}-r${n}`
+    if (key !== m.key) renamed.set(m.key, key)
+    const raw = join(dir, 'homapod', 'raw', key + ext)
+    tracks.set(key, { ...m, key, t1: null, raw, out: createWriteStream(raw), bytes: 0 })
+    lastData = Date.now()
     send()
   })
   ipcMain.on('homapod:chunk', (e, key: string, buf: Uint8Array) => {
     if (!fromRec(e)) return
-    const t = tracks.get(key); if (!t) return
-    t.out.write(Buffer.from(buf)); t.bytes += buf.byteLength
+    const t = tracks.get(renamed.get(key) ?? key); if (!t) return
+    t.out.write(Buffer.from(buf)); t.bytes += buf.byteLength; lastData = Date.now()
   })
   ipcMain.on('homapod:trackEnd', (e, key: string, at: number) => { if (fromRec(e)) { const t = tracks.get(key); if (t) t.t1 = at } })
   ipcMain.on('homapod:error', (e, msg: string) => { if (fromRec(e)) { message = msg; send() } })
   ipcMain.on('homapod:stopped', (e) => { if (fromRec(e)) stopped?.() })
 
   ipcMain.handle('homapod:stop', () => stopRecording())
+  const isRec = () => (phase as string) === 'recording'   // read live: a new recording may have started meanwhile
+  let savingJobs = 0   // HomaPods still being saved in the background; a new recording can start meanwhile
   async function stopRecording(): Promise<Project | null> {
     autoStarted = false
     if (diskTimer) { clearInterval(diskTimer); diskTimer = null }
@@ -249,16 +277,21 @@ export function registerHomapod(deps: {
     await new Promise<void>((res) => { stopped = res; recWin!.webContents.send('homapod:stop'); setTimeout(res, 20000) })
     stopped = null
     await Promise.all([...tracks.values()].map((t) => new Promise<void>((res) => t.out.end(res))))
+    // From here the files are complete on disk. The next recording can start straight away (Tassy, 2026-12-19: "while
+    // the previous one is saving, the recording can't start"); this one is converted in the background.
+    const out = dir, snap = snapNow()
+    savingJobs++; phase = 'ready'; startedAt = 0; liveOpts = null; message = 'Saving the last recording in the background. You can record again.'; send()
     try {
-      const p = await finalize(dir)
-      phase = 'ready'; message = null; startedAt = 0; saved = p.dir; send()
-      if (awake !== null) { powerSaveBlocker.stop(awake); awake = null }
-      if (quitAfterSave) setTimeout(() => app.quit(), 500)
+      const p = await finalize(out, snap)
+      saved = p.dir; if (!isRec()) message = null
       return p
     } catch (err) {
-      phase = 'ready'; message = `The recording is saved as raw files in ${dir}, but making the project failed: ${(err as Error).message}`; startedAt = 0; send()
-      if (awake !== null) { powerSaveBlocker.stop(awake); awake = null }
+      message = `The recording is kept as raw files in ${out}, but making the project failed: ${(err as Error).message}`
       throw err
+    } finally {
+      savingJobs--; send()
+      if (awake !== null && !isRec() && savingJobs === 0) { powerSaveBlocker.stop(awake); awake = null }
+      if (quitAfterSave && savingJobs === 0 && !isRec()) setTimeout(() => app.quit(), 500)
     }
   }
 
@@ -271,10 +304,13 @@ export function registerHomapod(deps: {
     p.stderr.on('data', (d) => { err += d })
     p.on('close', (c) => c === 0 ? res() : rej(new Error(err.trim().slice(-400) || `ffmpeg exited ${c}`)))
   })
-  const say = (m: string) => { message = m; send() }
+  const say = (m: string) => { if (phase !== 'recording') { message = m; send() } }
 
-  async function finalize(out: string): Promise<Project> {
-    const list = [...tracks.values()].filter((t) => t.bytes > 0)
+  type Snap = { tracks: Track[]; labels: Record<string, string>; maxSize: Record<string, { w: number; h: number }>; hostName: string; room: string; mode: 'here' | 'chrome' }
+  const snapNow = (): Snap => ({ tracks: [...tracks.values()], labels: { ...labels }, maxSize: { ...maxSize }, hostName, room, mode })
+  async function finalize(out: string, snap: Snap = snapNow()): Promise<Project> {
+    const { labels, maxSize, hostName, room, mode } = snap
+    const list = snap.tracks.filter((t) => t.bytes > 0)
     if (!list.length) throw new Error('Nothing was recorded: no camera, mic or guest was connected.')
     const hp = join(out, 'homapod'), media = join(out, 'media')
     mkdirSync(media, { recursive: true })
@@ -283,7 +319,8 @@ export function registerHomapod(deps: {
     for (const t of list) {
       const label = t.sid ? labels[t.sid] || 'Guest' : t.kind === 'host-mic' || t.hasAudio ? hostName : `${hostName} camera`
       say(`Saving ${label}…`)
-      const base = t.kind === 'guest' ? `guest-${safe(label)}${t.key.match(/-\d+$/)?.[0] ?? ''}` : t.kind
+      // one file per part, never shared: the part tag (-2, -p2, -r2…) stays in the name so parts can't overwrite each other
+      const base = t.kind === 'guest' ? `guest-${safe(label)}${t.sid ? t.key.slice(`guest-${t.sid.replace(/[^\w-]/g, '')}`.length) : ''}` : t.key
       let video: string | null = null, wav: string | null = null
       if (t.hasVideo) {
         video = join(hp, base + '.mp4')
@@ -295,17 +332,23 @@ export function registerHomapod(deps: {
         const px = (t.width ?? 1920) * (t.height ?? 1080)
         const mbps = Math.max(8, Math.round(px * 8 / 1_000_000))
         // constant 30 fps (the call's frames arrive unevenly), sound kept in the file, nothing scaled
-        await ff(['-fflags', '+genpts', '-i', t.raw, '-map', '0:v:0', ...(t.hasAudio ? ['-map', '0:a:0', '-c:a', 'aac', '-b:a', '256k', '-af', 'aresample=async=1:first_pts=0'] : []),
-          '-fps_mode', 'cfr', '-r', '30', '-vf', fit,
-          ...(process.platform === 'darwin' ? ['-c:v', 'h264_videotoolbox', '-b:v', `${mbps}M`] : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '16']),
-          '-movflags', '+faststart', video])
+        // one unreadable part (a crash can leave a near-empty file) must never stop the rest from being saved
+        try {
+          await ff(['-fflags', '+genpts', '-i', t.raw, '-map', '0:v:0', ...(t.hasAudio ? ['-map', '0:a:0', '-c:a', 'aac', '-b:a', '256k', '-af', 'aresample=async=1:first_pts=0'] : []),
+            '-fps_mode', 'cfr', '-r', '30', '-vf', fit,
+            ...(process.platform === 'darwin' ? ['-c:v', 'h264_videotoolbox', '-b:v', `${mbps}M`] : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '16']),
+            '-movflags', '+faststart', video])
+        } catch (e) { console.log(`[homapod] ${t.key}: no usable video (${(e as Error).message.slice(-120)})`); rmSync(video, { force: true }); video = null }
       }
       if (t.hasAudio) {
         wav = join(hp, base + '.wav')
-        await ff(['-i', t.raw, '-map', '0:a:0', '-af', 'aresample=async=1:first_pts=0', '-ac', '1', '-ar', '48000', '-c:a', 'pcm_s16le', wav])
+        try { await ff(['-i', t.raw, '-map', '0:a:0', '-af', 'aresample=async=1:first_pts=0', '-ac', '1', '-ar', '48000', '-c:a', 'pcm_s16le', wav]) }
+        catch (e) { console.log(`[homapod] ${t.key}: no usable sound (${(e as Error).message.slice(-120)})`); rmSync(wav, { force: true }); wav = null }
       }
-      // her camera's big capture file goes as soon as it is converted, so saving never needs two copies of it at once
-      if (t.kind !== 'guest') rmSync(t.raw, { force: true })
+      if (!video && !wav) continue   // nothing in it; its capture file stays in homapod/raw, untouched
+      // her camera's big capture file goes as soon as it is fully converted, so saving never needs two copies of it at
+      // once. Anything that did not convert keeps its capture file: nothing recorded is ever deleted unconverted.
+      if (t.kind !== 'guest' && (!t.hasVideo || video) && (!t.hasAudio || wav)) rmSync(t.raw, { force: true })
       made.push({ key: t.key, kind: t.kind, sid: t.sid, label, video: video ? `homapod/${basename(video)}` : null, wav: wav ? `homapod/${basename(wav)}` : null,
                   start: 0, end: t.t1 ? (t.t1 - t.t0) / 1000 : null, width: t.width, height: t.height, _t0: t.t0 })
     }
@@ -314,6 +357,52 @@ export function registerHomapod(deps: {
     const mainT = vids.find((m) => m.kind === 'host-camera') ?? vids.sort((a, b) => (b.end ?? 0) - (a.end ?? 0))[0] ?? null
     const t0 = mainT ? mainT._t0 : Math.min(...made.map((m) => m._t0))
     for (const m of made) m.start = (m._t0 - t0) / 1000
+
+    // One person's recording can come in parts: every 10 minutes a new file starts (files must stay far below 4 GB), a
+    // crash restarts the recorder, a guest drops and rejoins. Each person's parts are joined back into ONE continuous
+    // video (black only where nothing was recorded); where two parts overlap by a moment, the later one's head is
+    // trimmed so picture and voice never drift. The same trims apply to the sound mix below.
+    const probeBin = (deps.ffmpeg() ?? 'ffmpeg').replace(/ffmpeg$/, 'ffprobe')
+    const dur = (f: string) => new Promise<number>((res) => { const p = spawn(probeBin, ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', f]); let o = ''; p.stdout.on('data', (x) => { o += x }); p.on('close', () => res(parseFloat(o) || 0)) })
+    const trimHead = new Map<string, number>()
+    const groups = new Map<string, typeof made>()
+    for (const m of made) { const g = m.kind === 'guest' ? `guest:${m.sid}` : m.kind; groups.set(g, [...(groups.get(g) ?? []), m]) }
+    for (const [, parts] of groups) {
+      parts.sort((x, y) => x.start - y.start)
+      let end = -Infinity
+      for (const m of parts) {
+        const f = m.video ? join(out, m.video) : m.wav ? join(out, m.wav) : null
+        const len = f ? await dur(f) : (m.end ?? 0)
+        if (end > m.start + 0.001) trimHead.set(m.key, Math.min(end - m.start, len))
+        end = Math.max(end, m.start + len)
+      }
+      const vparts = parts.filter((m) => m.video)
+      if (vparts.length < 2) continue
+      say(`Joining ${vparts[0].label}'s parts…`)
+      const W = vparts[0].width ?? 1920, H = vparts[0].height ?? 1080, FPS = 30
+      // Exact to the frame: each part fills its own stretch of the timeline, from where it starts (after any overlap is
+      // cut) to where the next one starts. Frame numbers come from absolute times, so rounding never adds up over an hour.
+      const t0 = vparts[0].start
+      const from = vparts.map((m) => m.start + (trimHead.get(m.key) ?? 0))
+      const lens = await Promise.all(vparts.map((m) => dur(join(out, m.video!))))
+      const ends = vparts.map((m, i) => i < vparts.length - 1 ? from[i + 1] : m.start + lens[i])
+      const ins: string[] = [], chains: string[] = [], seq: string[] = []
+      vparts.forEach((m, i) => {
+        const frames = Math.max(1, Math.round((ends[i] - t0) * FPS) - Math.round((from[i] - t0) * FPS))
+        const cut = trimHead.get(m.key) ?? 0
+        ins.push('-i', join(out, m.video!))
+        chains.push(`[${i}:v]trim=start=${cut.toFixed(3)},setpts=PTS-STARTPTS,scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${FPS},format=yuv420p,tpad=stop_mode=clone:stop_duration=600,trim=end_frame=${frames},setpts=PTS-STARTPTS[p${i}]`)
+        seq.push(`[p${i}]`)
+      })
+      const at = ends[ends.length - 1]
+      const base = vparts[0].kind === 'guest' ? `guest-${(vparts[0].label || 'guest').replace(/[^\w-]+/g, '-')}-joined` : `${vparts[0].kind}-joined`
+      const joined = join(hp, `${base}.mp4`)
+      await ff([...ins, '-filter_complex', `${chains.join(';')};${seq.join('')}concat=n=${seq.length}:v=1:a=0[v]`, '-map', '[v]',
+        ...(process.platform === 'darwin' ? ['-c:v', 'h264_videotoolbox', '-b:v', `${Math.max(8, Math.round(W * H * 8 / 1_000_000))}M`] : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '16']), '-movflags', '+faststart', joined])
+      if (!process.env.NARRATE_TEST_KEEP) for (const m of vparts) rmSync(join(out, m.video!), { force: true })
+      vparts.forEach((m, i) => { m.video = i === 0 ? `homapod/${basename(joined)}` : null })
+      vparts[0].end = at - vparts[0].start
+    }
 
     say('Making the project…')
     let mainVideo = mainT?.video ? join(out, mainT.video) : null
@@ -334,7 +423,11 @@ export function registerHomapod(deps: {
       const ins = voices.flatMap((v) => ['-i', join(out, v.wav!)])
       // every voice is levelled first, so a quiet mic sits as loud as the guest's call audio (her own was 23 dB lower, 2026-12-19)
       const lvl = 'dynaudnorm=f=250:g=31:p=0.9:m=30'
-      const chains = voices.map((v, i) => v.start >= 0 ? `[${i}:a]${lvl},adelay=${Math.round(v.start * 1000)}:all=1[a${i}]` : `[${i}:a]atrim=start=${(-v.start).toFixed(3)},asetpts=N/SR/TB,${lvl}[a${i}]`)
+      const chains = voices.map((v, i) => {
+        const st = v.start + (trimHead.get(v.key) ?? 0), cut = trimHead.get(v.key) ?? 0   // overlap with the previous part: dropped
+        const head = cut > 0 ? `atrim=start=${cut.toFixed(3)},asetpts=N/SR/TB,` : ''
+        return st >= 0 ? `[${i}:a]${head}${lvl},adelay=${Math.round(st * 1000)}:all=1[a${i}]` : `[${i}:a]atrim=start=${Math.max(cut, -v.start).toFixed(3)},asetpts=N/SR/TB,${lvl}[a${i}]`
+      })
       const mix = voices.length > 1 ? `${voices.map((_, i) => `[a${i}]`).join('')}amix=inputs=${voices.length}:normalize=0:dropout_transition=0[m]` : `[a0]anull[m]`
       await ff([...ins, '-filter_complex', `${chains.join(';')};${mix}`, '-map', '[m]', '-ac', '1', '-ar', '48000', '-c:a', 'pcm_s16le', join(out, 'mic.wav.tmp.wav')])
       renameSync(join(out, 'mic.wav.tmp.wav'), join(out, 'mic.wav'))
@@ -362,7 +455,7 @@ export function registerHomapod(deps: {
   // ---- a HomaPod cut off mid-recording (crash, forced quit, power loss) is saved the next time HomaCapture opens --------
   // Its capture files are already on disk (written every second); each track's start comes from when its file was made.
   async function recoverUnfinished() {
-    if (phase === 'recording' || phase === 'saving') return
+    if (phase === 'recording' || phase === 'saving' || savingJobs > 0) return
     let dirs: string[] = []
     try { dirs = readdirSync(deps.recordings).filter((d) => d.startsWith('homapod-') && (!test || d.includes('hptest'))).map((d) => join(deps.recordings, d)) } catch { return }   // tests only ever touch their own
     const probeBin = (deps.ffmpeg() ?? 'ffmpeg').replace(/ffmpeg$/, 'ffprobe')
@@ -398,7 +491,7 @@ export function registerHomapod(deps: {
           width: info.w || null, height: info.h || null, hasVideo: info.v, hasAudio: info.a, raw: join(raw, f), out: null as unknown as WriteStream, bytes: st.size })
       }
       room = session.room ?? room; mode = session.mode ?? mode
-      try { const p = await finalize(d); saved = p.dir; message = 'A HomaPod that was cut off has been saved.' }
+      try { const p = await finalize(d, { tracks: [...tracks.values()], labels: { ...labels }, maxSize: { ...maxSize }, hostName, room: session.room ?? room, mode: session.mode ?? mode }); saved = p.dir; message = 'A HomaPod that was cut off has been saved.' }
       catch (err) { message = `A HomaPod that was cut off could not be saved yet: ${(err as Error).message}` }
       room = keep.room; mode = keep.mode; tracks = keep.tracks
       phase = room ? 'ready' : 'off'; send()
@@ -448,6 +541,8 @@ export function registerHomapod(deps: {
     /** tests only: hang up the call window (as if she closed the call) */
     hangUp: () => { callWin?.destroy(); callWin = null },
     status: () => status(),
+    /** tests only: crash the hidden recorder, like the 12:03 crash */
+    crashRecorder: () => { recWin?.webContents.forcefullyCrashRenderer() },
     /** tests only: swap a guest's tracks the way VDO.Ninja does on a quality change, to prove the recorder follows it */
     testSwap: (): Promise<boolean> => recWin ? recWin.webContents.executeJavaScript(
       `(() => { const v = document.querySelector('video[data-sid]'); if (!v || !v.srcObject) return false; v.srcObject = new MediaStream(v.srcObject.getTracks().map(t => t.clone())); return true })()`) : Promise.resolve(false),

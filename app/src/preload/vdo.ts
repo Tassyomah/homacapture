@@ -8,7 +8,7 @@
 import { ipcRenderer } from 'electron'
 
 type Opts = { hostSid: string; micLabel: string | null; camLabel: string | null; headphones: boolean }
-type Rec = { mr: MediaRecorder; key: string; sig: string; done: Promise<void> }
+type Rec = { mr: MediaRecorder; key: string; sig: string; done: Promise<void>; stream: MediaStream; base: string; part: number; kind: 'guest' | 'host-camera' | 'host-mic'; sid: string | null; bitrate: number; t0: number; bytes: number; next?: Rec }
 
 /** One recorder per guest. VDO.Ninja swaps a guest's tracks mid-call (quality changes, reconnects); MediaRecorder can't
  *  follow a changed track set, so a new set of live tracks closes the old file and starts the next segment. */
@@ -33,7 +33,7 @@ const pickMime = (video: boolean, guest = false) => {
 
 const sigOf = (s: MediaStream) => s.getTracks().filter((t) => t.readyState === 'live').map((t) => t.id).sort().join(',')
 
-function record(stream: MediaStream, key: string, kind: 'guest' | 'host-camera' | 'host-mic', sid: string | null, bitrate: number): Rec {
+function record(stream: MediaStream, key: string, kind: 'guest' | 'host-camera' | 'host-mic', sid: string | null, bitrate: number, base = key, part = 1): Rec {
   const video = stream.getVideoTracks().length > 0
   const mimeType = pickMime(video, kind === 'guest')
   const mr = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: video ? bitrate : undefined, audioBitsPerSecond: 256000 })
@@ -43,14 +43,33 @@ function record(stream: MediaStream, key: string, kind: 'guest' | 'host-camera' 
   let pending = Promise.resolve()
   mr.ondataavailable = (e) => {
     if (!e.data.size) return
+    r.bytes += e.data.size
     pending = pending.then(async () => ipcRenderer.send('homapod:chunk', key, new Uint8Array(await e.data.arrayBuffer())))
   }
   const done = new Promise<void>((res) => { mr.onstop = () => { void pending.then(() => { ipcRenderer.send('homapod:trackEnd', key, Date.now()); res() }) } })
   mr.onerror = () => { try { if (mr.state !== 'inactive') mr.stop() } catch { /* already stopped */ } }
+  const r: Rec = { mr, key, sig: sigOf(stream), done, stream, base, part, kind, sid, bitrate, t0: Date.now(), bytes: 0 }
   mr.start(1000)
-  const r = { mr, key, sig: sigOf(stream), done }
   all.push(r)
   return r
+}
+
+/** A recording file must never reach 4 GB: Chromium's recorder crashed at exactly 4.29 GB on 2026-12-19 (twice, about
+ *  14 min of her camera). Every 10 minutes (or 3 GB) the file is closed and the next part starts at once on the same
+ *  stream; the parts are joined back into one video when she stops. */
+const PART_MS = Number(process.env.NARRATE_TEST_PART_MS) || 10 * 60 * 1000, PART_BYTES = 3_000_000_000
+function rotate(r: Rec) {
+  if (r.mr.state === 'inactive' || r.next) return
+  const live = r.stream.getTracks().some((t) => t.readyState === 'live')
+  if (!live) return
+  const old = r   // closes through its own onstop: its last chunks are sent before its end is marked
+  const next = record(r.stream, `${r.base}-p${r.part + 1}`, r.kind, r.sid, r.bitrate, r.base, r.part + 1)
+  r.next = next
+  if (r.sid && bySid.get(r.sid) === r) bySid.set(r.sid, next)
+  try { old.mr.stop() } catch { /* already stopped */ }
+}
+function checkParts() {
+  for (const r of [...all]) if (!r.next && r.mr.state === 'recording' && (Date.now() - r.t0 > PART_MS || r.bytes > PART_BYTES)) rotate(r)
 }
 
 function scanGuests() {
@@ -103,7 +122,7 @@ async function start(o: Opts) {
     ipcRenderer.send('homapod:error', `HomaCapture could not open your ${String((e as Error).message).toLowerCase().includes('video') ? 'camera' : 'microphone'}: ${(e as Error).message}`)
   }
   scanGuests()
-  scan = window.setInterval(scanGuests, 500)
+  scan = window.setInterval(() => { scanGuests(); checkParts() }, 500)
 }
 
 async function stop() {

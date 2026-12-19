@@ -245,3 +245,34 @@ export async function homapodRecover(win: BrowserWindow, hp: { status: () => { p
   console.log('HPTEST ' + JSON.stringify(out))
   void win; app.exit(0)
 }
+
+/** NARRATE_TEST_HOMAPOD=crash: the recorder crashes mid-recording; it must restart, keep recording, and save one continuous HomaPod. */
+export async function homapodCrash(win: BrowserWindow, hp: { crashRecorder: () => void; status: () => { phase: string; stalled?: boolean; message: string | null } }, ffmpeg: string) {
+  const js = <T,>(code: string) => win.webContents.executeJavaScript(code) as Promise<T>
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms))
+  const say = (o: unknown) => console.log('HPTEST ' + JSON.stringify(o))
+  try {
+    if (win.webContents.isLoading()) await new Promise<void>((r) => win.webContents.once('did-finish-load', () => r()))
+    const room = 'hptest' + Math.random().toString(36).slice(2, 8)
+    const gs = session.fromPartition('hptest-guest'); gs.setPermissionRequestHandler((_w, _p, cb) => cb(true))
+    const guest = new BrowserWindow({ show: false, webPreferences: { partition: 'hptest-guest', backgroundThrottling: false } })
+    guest.webContents.setAudioMuted(true)
+    await guest.loadURL(guestLink(room, 'Crash Guest') + '&autostart')
+    await js(`window.narrate.homapodPrepare({ room: '${room}', guest: '', host: 'Tassy', mode: 'chrome' })`)
+    for (let i = 0; i < 30 && !(await js<{ guests: unknown[] }>('window.narrate.homapodStatus()')).guests.length; i++) await wait(1000)
+    await js(`window.narrate.homapodRecord({ micLabel: 'default', camLabel: 'default', headphones: true })`)
+    await wait(8000)
+    hp.crashRecorder(); say({ step: 'crashed' })
+    await wait(2500); say({ step: 'right-after', phase: hp.status().phase, message: hp.status().message })
+    await wait(15000)
+    const mid = await js<{ tracks: { key: string; bytes: number }[]; stalled?: boolean }>('window.narrate.homapodStatus()'); say({ step: 'recording-again', stalled: mid.stalled, tracks: mid.tracks.map((t) => [t.key, t.bytes]) })
+    const p = await js<{ dir: string } | null>('window.narrate.homapodStop()')
+    if (!p) throw new Error('no project')
+    const f = JSON.parse(readFileSync(join(p.dir, 'homapod.json'), 'utf8')) as { tracks: { label: string; kind: string; video: string | null; start: number; end: number | null }[] }
+    say({ step: 'saved', tracks: f.tracks.map((t) => [t.label, t.kind, t.video, +t.start.toFixed(1), t.end && +t.end.toFixed(1)]) })
+    const d = (x: string) => spawnSync(ffmpeg.replace(/ffmpeg$/, 'ffprobe'), ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', join(p.dir, x)], { encoding: 'utf8' }).stdout.trim()
+    say({ step: 'lengths', screen: d('screen.mp4'), mic: d('mic.wav') })
+    guest.destroy()
+  } catch (e) { say({ step: 'error', message: (e as Error).message }) }
+  app.exit(0)
+}

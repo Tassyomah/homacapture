@@ -24,6 +24,7 @@ export function HomaPodBar() {
     <div className="hpcard drag">
       {st.phase === 'recording' ? <>
         <div className="hpcard-top"><span className="dot" /><span className="time">{time}</span></div>
+        {st.stalled && <span className="hpcard-alarm">Not recording! Press Stop, then Record.</span>}
         <span className={'hpcard-who' + (st.guests.length ? '' : ' warn')}>{st.guests.length ? who : 'No guest yet, recording only you'}</span>
         <button className="no-drag stop" onClick={() => void window.narrate.homapodStop()}>Stop</button>
       </> : st.phase === 'saving' ? <>

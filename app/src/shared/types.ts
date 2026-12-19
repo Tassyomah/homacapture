@@ -396,6 +396,8 @@ export interface HomapodStatus {
   auto: boolean
   /** the host's own camera is in the call right now */
   hostInCall: boolean
+  /** recording, but nothing has arrived for 6 s: something is wrong */
+  stalled?: boolean
   tracks: { key: string; kind: HomapodTrack['kind']; label: string; bytes: number }[]
 }
 export interface HomapodTrack {
