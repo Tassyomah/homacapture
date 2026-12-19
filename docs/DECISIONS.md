@@ -146,3 +146,10 @@ Tassy: "the script editor is not detailed enough… it has to be granular… I n
 - Floating Record/Stop bar (on top of Chrome or the call window, never takes focus when it appears).
 - Scenes (Riverside-style, all four she picked): Auto mix and match (solo on the talker, side by side/stacked when both talk; turns under 2 s don't cut), Side by side, Speaker big + others small, Stacked for shorts (switches to 9:16). Hand changes from the playhead win over the layout. Space, corners, name labels. Who-talks-when = `narrate.py talk` → talk.json from each person's own voice track.
 - Riverside dropped (sign-up needs a card). Tested both modes with two guests: everyone sees/hears the host, every party saved with its own video and voice.
+
+## 2026-12-19 · HomaPod made safe for long interviews (from Tassy's live Clinton James interview)
+- Root cause of two crashes at 14 min: Chromium's recorder dies when one file reaches ~4.29 GB (her 1080p camera at 40 Mbps). Fix: every recording file is closed and a new one started every 10 min or 3 GB; on Stop each person's parts are joined frame-exact (overlaps trimmed, gaps black) so picture and voice stay in sync. Verified live: 43 min, 5 parts each, clean.
+- Recorder crash → it restarts by itself and recording continues (new parts, same HomaPod); the card shows "Not recording!" if nothing arrives for 6 s.
+- A new recording can start while the last one saves; Quit is refused while recording/saving; the Mac is kept awake while recording; low-space warning, auto-save under 3 GB free; cut-off HomaPods are saved on the next start (TODO: that recovery must not block a new call); unusable parts are skipped and nothing is deleted unless it converted.
+- Call quality: links carry quality=0, totalroombitrate=6000, roombitrate=6000, scale=100 (VDO.Ninja rooms otherwise cap each viewer at 500 kbps and shrink video to the tile); the call opens on her laptop camera (vd=), iPhone cameras/mics are left out.
+- Windows: narrate_win.py gained the align and talk commands; phone links fall back to hard links.

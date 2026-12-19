@@ -11,7 +11,7 @@
  * sound (`narrate.py align`); they are linked, never copied.
  */
 import { app, BrowserWindow, dialog, ipcMain, powerSaveBlocker, screen, session, shell, type IpcMainEvent } from 'electron'
-import { createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statfsSync, statSync, symlinkSync, writeFileSync, type WriteStream } from 'node:fs'
+import { createWriteStream, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statfsSync, statSync, symlinkSync, writeFileSync, type WriteStream } from 'node:fs'
 import { basename, extname, join } from 'node:path'
 import { spawn } from 'node:child_process'
 import type { HomapodFile, HomapodGuest, HomapodStatus, HomapodTrack, PodTalk, Project } from '../shared/types'
@@ -528,7 +528,9 @@ export function registerHomapod(deps: {
       const a = await deps.recorder.align(src, refs.map((t) => join(d, t.wav!)))
       const ref = refs[a.ref]
       const link = join(d, 'media', `phone-${basename(src, extname(src)).replace(/[^\w-]+/g, '-')}${extname(src).toLowerCase()}`)
-      if (!existsSync(link)) symlinkSync(src, link)     // the 4K original stays where it is; nothing copied
+      // the 4K original stays where it is; nothing copied. Windows refuses symlinks without admin rights: a hard link
+      // there (same drive), and if even that fails the offset is still saved and the original is used from where it is.
+      if (!existsSync(link)) { try { symlinkSync(src, link) } catch { try { linkSync(src, link) } catch { /* path kept in homapod.json */ } } }
       const entry = { file: src, media: `media/${basename(link)}`, start: +(a.offset + ref.start).toFixed(3), matchedTo: ref.label, score: +a.score.toFixed(1), confident: a.confident,
         size: statSync(src).size }
       file.phones = [...file.phones.filter((p) => p.file !== src), entry]
