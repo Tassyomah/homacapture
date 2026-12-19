@@ -74,6 +74,10 @@ export async function homapodSelfTest(win: BrowserWindow, ffmpeg: string, swap: 
     await js(`window.narrate.homapodRecord({ micLabel: 'default', camLabel: 'default', headphones: true })`)
     await wait(5000)
     say({ step: 'swap', ok: await swap() })
+    // the guest's picture changes size mid-call (what VDO.Ninja does on a real connection)
+    const resize = (w: number, h: number) => guest.webContents.executeJavaScript(`(async () => { const t = [...document.querySelectorAll('video')].map(v => v.srcObject).filter(Boolean).flatMap(s => s.getVideoTracks()).find(t => !/remote/i.test(t.label)); if (!t) return 'no local track'; await t.applyConstraints({ width: ${w}, height: ${h} }); const s = t.getSettings(); return s.width + 'x' + s.height })()`)
+    say({ step: 'resize', to: await resize(640, 360) }); await wait(3000)
+    say({ step: 'resize', to: await resize(1280, 720) }); await wait(3000)
     await wait(7000)
     const mid = await js<{ tracks: unknown[] }>('window.narrate.homapodStatus()'); say({ step: 'recording', tracks: mid.tracks })
     const p = await js<{ dir: string } | null>('window.narrate.homapodStop()')
@@ -90,8 +94,13 @@ export async function homapodSelfTest(win: BrowserWindow, ffmpeg: string, swap: 
     const hp = JSON.parse(readFileSync(join(p.dir, 'homapod.json'), 'utf8')) as { tracks: { kind: string; wav: string | null; video: string | null; label: string }[] }
     for (const t of hp.tracks) {
       const level = t.wav ? spawnSync(ffmpeg, ['-i', join(p.dir, t.wav), '-af', 'volumedetect', '-f', 'null', '-'], { encoding: 'utf8' }).stderr : 'no sound file'
-      say({ step: 'party', who: t.label, kind: t.kind, video: t.video, voice: (level.match(/mean_volume: [-\d.]+ dB/) ?? ['?'])[0] })
+      const dec = t.video ? spawnSync(ffmpeg, ['-v', 'error', '-i', join(p.dir, t.video), '-f', 'null', '-'], { encoding: 'utf8' }).stderr.split('\n').filter(Boolean).length : 0
+      say({ step: 'party', who: t.label, kind: t.kind, video: t.video, decodeErrors: dec, voice: (level.match(/mean_volume: [-\d.]+ dB/) ?? ['?'])[0] })
     }
+    // frames from the guest's video across the recording, to look at
+    const g = hp.tracks.find((t) => t.kind === 'guest' && t.video)
+    if (g && process.env.NARRATE_TEST_SHOTS) for (const at of [2, 6, 9, 12]) spawnSync(ffmpeg, ['-v', 'error', '-y', '-ss', String(at), '-i', join(p.dir, g.video!), '-frames:v', '1', '-vf', 'scale=480:-2', join(process.env.NARRATE_TEST_SHOTS, `guestframe-${at}.jpg`)])
+    say({ step: 'mix', level: (spawnSync(ffmpeg, ['-i', join(p.dir, 'mic.wav'), '-af', 'volumedetect', '-f', 'null', '-'], { encoding: 'utf8' }).stderr.match(/mean_volume: [-\d.]+ dB/) ?? ['?'])[0], raw: readdirSync(join(p.dir, 'homapod', 'raw')) })
     chrome?.destroy()
     guest.destroy(); guest2.destroy()
   } catch (e) { say({ step: 'error', message: (e as Error).message }) }

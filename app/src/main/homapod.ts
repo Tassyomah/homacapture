@@ -53,6 +53,7 @@ export function registerHomapod(deps: {
   let dir: string | null = null, startedAt = 0, phase: HomapodStatus['phase'] = 'off', message: string | null = null
   let guests: HomapodGuest[] = []
   const labels: Record<string, string> = {}
+  const maxSize: Record<string, { w: number; h: number }> = {}   // the largest picture each guest sent during the call
   let tracks = new Map<string, Track>()
   let poll: NodeJS.Timeout | null = null
   let stopped: (() => void) | null = null
@@ -124,6 +125,7 @@ export function registerHomapod(deps: {
         const { v, l } = JSON.parse(r) as { v: { sid: string; w: number; h: number; a: boolean }[]; l: [string, string][] }
         for (const [sid, label] of l) if (sid && label) labels[sid] = label
         guests = v.filter((g) => g.sid !== HOST_SID).map((g) => ({ sid: g.sid, label: labels[g.sid] || 'Guest', width: g.w, height: g.h, audio: g.a }))
+        for (const g of guests) { const m = maxSize[g.sid]; if (g.width * g.height > (m ? m.w * m.h : 0)) maxSize[g.sid] = { w: g.width, h: g.height } }
         const wasIn = hostInCall
         hostInCall = v.some((g) => g.sid === HOST_SID)
         if (autoRecord && hostInCall && !wasIn && phase === 'ready') { autoStarted = true; void startRecording(recOpts) }
@@ -251,11 +253,16 @@ export function registerHomapod(deps: {
       let video: string | null = null, wav: string | null = null
       if (t.hasVideo) {
         video = join(hp, base + '.mp4')
+        // a guest's picture changes size during a call: every frame goes into one fixed size, the largest they sent
+        const big = t.sid ? maxSize[t.sid] : undefined
+        const W = Math.max(2, Math.round((big?.w ?? t.width ?? 1280) / 2) * 2), H = Math.max(2, Math.round((big?.h ?? t.height ?? 720) / 2) * 2)
+        const fit = t.kind === 'guest' ? `scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p` : 'scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p'
+        if (t.kind === 'guest') { t.width = W; t.height = H }
         const px = (t.width ?? 1920) * (t.height ?? 1080)
         const mbps = Math.max(8, Math.round(px * 8 / 1_000_000))
         // constant 30 fps (the call's frames arrive unevenly), sound kept in the file, nothing scaled
         await ff(['-fflags', '+genpts', '-i', t.raw, '-map', '0:v:0', ...(t.hasAudio ? ['-map', '0:a:0', '-c:a', 'aac', '-b:a', '256k', '-af', 'aresample=async=1:first_pts=0'] : []),
-          '-fps_mode', 'cfr', '-r', '30', '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p',
+          '-fps_mode', 'cfr', '-r', '30', '-vf', fit,
           ...(process.platform === 'darwin' ? ['-c:v', 'h264_videotoolbox', '-b:v', `${mbps}M`] : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '16']),
           '-movflags', '+faststart', video])
       }
@@ -289,7 +296,9 @@ export function registerHomapod(deps: {
     if (voices.length) {
       say('Mixing everyone’s voices…')
       const ins = voices.flatMap((v) => ['-i', join(out, v.wav!)])
-      const chains = voices.map((v, i) => v.start >= 0 ? `[${i}:a]adelay=${Math.round(v.start * 1000)}:all=1[a${i}]` : `[${i}:a]atrim=start=${(-v.start).toFixed(3)},asetpts=N/SR/TB[a${i}]`)
+      // every voice is levelled first, so a quiet mic sits as loud as the guest's call audio (her own was 23 dB lower, 2026-12-19)
+      const lvl = 'dynaudnorm=f=250:g=31:p=0.9:m=30'
+      const chains = voices.map((v, i) => v.start >= 0 ? `[${i}:a]${lvl},adelay=${Math.round(v.start * 1000)}:all=1[a${i}]` : `[${i}:a]atrim=start=${(-v.start).toFixed(3)},asetpts=N/SR/TB,${lvl}[a${i}]`)
       const mix = voices.length > 1 ? `${voices.map((_, i) => `[a${i}]`).join('')}amix=inputs=${voices.length}:normalize=0:dropout_transition=0[m]` : `[a0]anull[m]`
       await ff([...ins, '-filter_complex', `${chains.join(';')};${mix}`, '-map', '[m]', '-ac', '1', '-ar', '48000', '-c:a', 'pcm_s16le', join(out, 'mic.wav.tmp.wav')])
       renameSync(join(out, 'mic.wav.tmp.wav'), join(out, 'mic.wav'))
@@ -302,7 +311,9 @@ export function registerHomapod(deps: {
       if (!m.video || m.video === 'screen.mp4') continue
       const to = join(media, basename(m.video)); renameSync(join(out, m.video), to); m.video = `media/${basename(to)}`
     }
-    rmSync(join(hp, 'raw'), { recursive: true, force: true })   // our own capture fragments, now converted
+    // her own camera's capture file is converted 1:1 and goes; each guest's original stays in homapod/raw, so a bad
+    // conversion can always be made again (their 2026-12-19 test video could not be recovered)
+    for (const t of list) if (t.kind !== 'guest') rmSync(t.raw, { force: true })
     const file: HomapodFile = { version: 1, room, mode, startedAt: new Date(t0).toISOString(), main: mainT?.key ?? null,
       tracks: made.map(({ _t0, ...m }) => m), phones: [] }
     writeFileSync(join(out, 'homapod.json'), JSON.stringify(file, null, 1))

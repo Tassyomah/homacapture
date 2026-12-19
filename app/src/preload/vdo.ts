@@ -20,9 +20,13 @@ let running = false
 let scan = 0
 const local: MediaStream[] = []
 
-const pickMime = (video: boolean) => {
+// Guests: WebM (VP9/VP8). VDO.Ninja changes a guest's picture size mid-call, and an MP4/H.264 recording turns to
+// coloured stripes after a size change (Tassy's Clinton test, 2026-12-19); WebM carries size changes cleanly.
+// Her own camera never changes size, so it stays MP4/H.264.
+const pickMime = (video: boolean, guest = false) => {
   const list = video
-    ? ['video/mp4;codecs=avc1.640033,mp4a.40.2', 'video/webm;codecs=h264,opus', 'video/webm;codecs=vp9,opus', 'video/webm']
+    ? guest ? ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm']
+            : ['video/mp4;codecs=avc1.640033,mp4a.40.2', 'video/webm;codecs=h264,opus', 'video/webm;codecs=vp9,opus', 'video/webm']
     : ['audio/webm;codecs=opus', 'audio/webm']
   return list.find((m) => MediaRecorder.isTypeSupported(m)) ?? ''
 }
@@ -31,7 +35,7 @@ const sigOf = (s: MediaStream) => s.getTracks().filter((t) => t.readyState === '
 
 function record(stream: MediaStream, key: string, kind: 'guest' | 'host-camera' | 'host-mic', sid: string | null, bitrate: number): Rec {
   const video = stream.getVideoTracks().length > 0
-  const mimeType = pickMime(video)
+  const mimeType = pickMime(video, kind === 'guest')
   const mr = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: video ? bitrate : undefined, audioBitsPerSecond: 256000 })
   const vt = stream.getVideoTracks()[0]?.getSettings()
   ipcRenderer.send('homapod:track', { key, kind, sid, mime: mr.mimeType || mimeType, t0: Date.now(), width: vt?.width ?? null, height: vt?.height ?? null,
