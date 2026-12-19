@@ -45,8 +45,9 @@ export function HomaPod({ projects, onOpen, onChanged }: { projects: Project[]; 
     void (async () => {
       try { (await navigator.mediaDevices.getUserMedia({ audio: true })).getTracks().forEach((t) => t.stop()) } catch { /* labels stay hidden */ }
       const all = await navigator.mediaDevices.enumerateDevices()
-      const m = all.filter((d) => d.kind === 'audioinput' && d.label && d.deviceId !== 'default').map((d) => d.label)
-      const c = all.filter((d) => d.kind === 'videoinput' && d.label).map((d) => d.label)
+      const m = all.filter((d) => d.kind === 'audioinput' && d.label && d.deviceId !== 'default' && !/iphone/i.test(d.label)).map((d) => d.label)
+      // iPhone cameras (Continuity Camera) are left out: her laptop camera is always the one (Tassy, 2026-12-19)
+      const c = all.filter((d) => d.kind === 'videoinput' && d.label && !/iphone/i.test(d.label)).map((d) => d.label)
       setMics(m); setCams(c)
       setMic((x) => m.includes(x) ? x : m[0] ?? ''); setCam((x) => x === 'none' || c.includes(x) ? x : c[0] ?? 'none')
     })()

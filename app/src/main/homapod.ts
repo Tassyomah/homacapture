@@ -169,7 +169,11 @@ export function registerHomapod(deps: {
     callWin.webContents.setWindowOpenHandler(({ url }) => { if (/^https:\/\//.test(url)) void shell.openExternal(url); return { action: 'deny' } })
     callWin.webContents.on('will-prevent-unload', (e) => e.preventDefault())
     callWin.on('closed', () => { callWin = null })
-    void callWin.loadURL(hostLink(room, hostName) + (test ? '&autostart' : ''))
+    // Her laptop camera, always (Tassy, 2026-12-19: "always set to my laptop camera, not my iPhone"): the call starts on
+    // the camera picked on the HomaPod screen, and never on an iPhone (Continuity Camera).
+    const cam = recOpts.camLabel && !/iphone/i.test(recOpts.camLabel) ? recOpts.camLabel : 'MacBook'
+    const vd = cam.replace(/\s*\([^)]*\)\s*$/, '').trim().toLowerCase().replace(/\s+/g, '_')
+    void callWin.loadURL(hostLink(room, hostName) + `&vd=${encodeURIComponent(vd)}` + (test ? '&autostart' : ''))
   }
   ipcMain.handle('homapod:openCall', () => { openCall(); return status() })
   ipcMain.handle('homapod:openChrome', () => shell.openExternal(hostLink(room, hostName)))
