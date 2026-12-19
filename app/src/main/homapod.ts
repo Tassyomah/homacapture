@@ -28,14 +28,16 @@ export function guestLink(room: string, guest: string) {
   const q = new URLSearchParams({ room }); q.set('webcam', ''); q.set('quality', '0')
   // guests see each other sharp: VDO.Ninja caps what each person receives in a room at 500 kbps by default (2026-12-19)
   q.set('totalroombitrate', '6000')
+  q.set('scale', '100')   // and full size: VDO.Ninja otherwise shrinks what you receive to the tile's size
+  q.set('roombitrate', '6000')   // and what each person SENDS to the others in the room is allowed up to 6 Mbps too
   if (guest.trim()) q.set('label', guest.trim())
   return `${VDO}?${q.toString().replace(/=(&|$)/g, '$1').replace(/\+/g, '%20')}`
 }
 export function hostLink(room: string, host: string) {
-  const q = new URLSearchParams({ room, push: HOST_SID }); q.set('webcam', ''); q.set('quality', '0'); q.set('totalroombitrate', '6000'); q.set('label', host || 'Host')
+  const q = new URLSearchParams({ room, push: HOST_SID }); q.set('webcam', ''); q.set('quality', '0'); q.set('totalroombitrate', '6000'); q.set('scale', '100'); q.set('roombitrate', '6000'); q.set('label', host || 'Host')
   return `${VDO}?${q.toString().replace(/=(&|$)/g, '$1').replace(/\+/g, '%20')}`
 }
-const sceneLink = (room: string) => `${VDO}?scene=0&room=${encodeURIComponent(room)}&videobitrate=12000&audiobitrate=256&cleanoutput`
+const sceneLink = (room: string) => `${VDO}?scene=0&room=${encodeURIComponent(room)}&videobitrate=12000&audiobitrate=256&scale=100&cleanoutput`   // scale=100: record guests at the size they send, not the hidden window's
 
 export function registerHomapod(deps: {
   main: () => BrowserWindow | null

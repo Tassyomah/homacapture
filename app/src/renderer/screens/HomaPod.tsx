@@ -62,7 +62,7 @@ export function HomaPod({ projects, onOpen, onChanged }: { projects: Project[]; 
   const phase = st?.phase ?? 'off'
   const live = phase === 'recording' || phase === 'saving'
   const joined = phase !== 'off' && st?.room === room
-  const guestLink = joined && st ? st.guestLink : `https://vdo.ninja/?room=${room}&webcam&quality=0&totalroombitrate=6000${guest.trim() ? `&label=${encodeURIComponent(guest.trim())}` : ''}`
+  const guestLink = joined && st ? st.guestLink : `https://vdo.ninja/?room=${room}&webcam&quality=0&totalroombitrate=6000&scale=100&roombitrate=6000${guest.trim() ? `&label=${encodeURIComponent(guest.trim())}` : ''}`
 
   const copy = async (what: string, text: string) => { await window.narrate.copyText(text); setCopied(what); setTimeout(() => setCopied(null), 1600) }
   const recCard = useRef<HTMLElement>(null)
