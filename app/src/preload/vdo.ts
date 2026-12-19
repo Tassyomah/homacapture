@@ -96,6 +96,7 @@ async function start(o: Opts) {
       const vs = cam.getVideoTracks()[0]?.getSettings()
       if (vs?.width && vs?.height && vs.height > vs.width) ipcRenderer.send('homapod:error', 'Your camera is sending an upright (vertical) picture. For YouTube, turn the phone sideways.')
     }
+    // captured at the highest rate (Tassy, 2026-12-19: "I don't want any quality lowered"); space is saved after, not here
     if (cam) record(new MediaStream([...cam.getVideoTracks(), ...(mic ? mic.getAudioTracks() : [])]), 'host-camera', 'host-camera', null, 40_000_000)
     else if (mic) record(mic, 'host-mic', 'host-mic', null, 0)
   } catch (e) {

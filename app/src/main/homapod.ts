@@ -10,8 +10,8 @@
  * camera in media/) plus homapod.json, the map the HomaPod edit pipeline reads. Phone 4K files are lined up later by
  * sound (`narrate.py align`); they are linked, never copied.
  */
-import { app, BrowserWindow, dialog, ipcMain, screen, session, shell, type IpcMainEvent } from 'electron'
-import { createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, type WriteStream } from 'node:fs'
+import { app, BrowserWindow, dialog, ipcMain, powerSaveBlocker, screen, session, shell, type IpcMainEvent } from 'electron'
+import { createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statfsSync, statSync, symlinkSync, writeFileSync, type WriteStream } from 'node:fs'
 import { basename, extname, join } from 'node:path'
 import { spawn } from 'node:child_process'
 import type { HomapodFile, HomapodGuest, HomapodStatus, HomapodTrack, PodTalk, Project } from '../shared/types'
@@ -62,6 +62,9 @@ export function registerHomapod(deps: {
   let poll: NodeJS.Timeout | null = null
   let stopped: (() => void) | null = null
   let saved: string | null = null
+  let quitAfterSave = false
+  let awake: number | null = null   // keeps the Mac awake while recording
+  let diskTimer: NodeJS.Timeout | null = null
   // Auto record (Tassy, 2026-11-21: "when i hit start/record for the vdo, the homapod recording should start as well"):
   // her own camera joining the room (VDO.Ninja's START, in Chrome or the call window) starts recording; leaving the call
   // for more than 10 s stops and saves. The record options come from the HomaPod screen.
@@ -185,7 +188,19 @@ export function registerHomapod(deps: {
 
 
   // Quitting HomaCapture closes the call windows first (a hidden VDO.Ninja page used to block Quit, 2026-11-21).
-  app.on('before-quit', () => { if (poll) clearInterval(poll); recWin?.destroy(); callWin?.destroy(); bar?.destroy() })
+  // Quitting never cuts a HomaPod off (2026-12-19: a quit mid-recording left 6 minutes unsaved): while it records or
+  // saves, Quit is refused with a message; otherwise the call windows close so Quit goes through.
+  app.on('before-quit', (e) => {
+    if (phase === 'recording' || phase === 'saving') {
+      e.preventDefault()
+      const w = deps.main()
+      if (!test) void dialog.showMessageBox(w ?? (undefined as unknown as BrowserWindow), { type: 'warning', buttons: ['OK'], message: phase === 'recording' ? 'A HomaPod is recording.' : 'A HomaPod is saving.',
+        detail: phase === 'recording' ? 'Press Stop on the card first. HomaCapture quits once it has saved.' : 'HomaCapture will quit by itself once it has saved.' })
+      if (phase === 'saving') quitAfterSave = true
+      return
+    }
+    if (poll) clearInterval(poll); recWin?.destroy(); callWin?.destroy(); bar?.destroy()
+  })
   ipcMain.handle('homapod:options', (_e, o: RecOpts & { auto: boolean }) => { recOpts = { micLabel: o.micLabel, camLabel: o.camLabel, headphones: o.headphones }; autoRecord = o.auto; send(); return status() })
   ipcMain.handle('homapod:record', async (_e, o: RecOpts) => { autoStarted = false; return startRecording(o) })
   async function startRecording(o: RecOpts) {
@@ -195,6 +210,13 @@ export function registerHomapod(deps: {
     dir = join(deps.recordings, `homapod-${room}-${stamp}`)
     mkdirSync(join(dir, 'homapod', 'raw'), { recursive: true })
     tracks = new Map(); startedAt = Date.now(); phase = 'recording'; message = null; saved = null
+    // the Mac must not sleep mid-call (a sleeping Mac stops the camera and the call)
+    if (awake === null) awake = powerSaveBlocker.start('prevent-display-sleep')
+    // space: warn under 20 GB free; under 3 GB it stops and saves by itself, so nothing is lost to a full disk
+    const freeGB = () => { try { const f = statfsSync(deps.recordings); return (f.bavail * f.bsize) / 1e9 } catch { return 999 } }
+    if (freeGB() < 20) message = `Only ${Math.round(freeGB())} GB free. A HomaPod needs about 30 GB per hour while it saves.`
+    if (diskTimer) clearInterval(diskTimer)
+    diskTimer = setInterval(() => { if (phase === 'recording' && freeGB() < 3) { message = 'Your Mac is almost full, so the HomaPod was stopped and saved.'; void stopRecording().catch(() => {}) } }, 10000)
     writeFileSync(join(dir, 'homapod', 'session.json'), JSON.stringify({ room, mode, guestName, startedAt }, null, 1))
     recWin!.webContents.send('homapod:start', { hostSid: HOST_SID, ...o })
     showBar()   // back up if she had closed it
@@ -221,6 +243,7 @@ export function registerHomapod(deps: {
   ipcMain.handle('homapod:stop', () => stopRecording())
   async function stopRecording(): Promise<Project | null> {
     autoStarted = false
+    if (diskTimer) { clearInterval(diskTimer); diskTimer = null }
     if (phase !== 'recording' || !dir || !recWin) return null
     phase = 'saving'; message = 'Saving the tracks…'; send()
     await new Promise<void>((res) => { stopped = res; recWin!.webContents.send('homapod:stop'); setTimeout(res, 20000) })
@@ -229,9 +252,12 @@ export function registerHomapod(deps: {
     try {
       const p = await finalize(dir)
       phase = 'ready'; message = null; startedAt = 0; saved = p.dir; send()
+      if (awake !== null) { powerSaveBlocker.stop(awake); awake = null }
+      if (quitAfterSave) setTimeout(() => app.quit(), 500)
       return p
     } catch (err) {
       phase = 'ready'; message = `The recording is saved as raw files in ${dir}, but making the project failed: ${(err as Error).message}`; startedAt = 0; send()
+      if (awake !== null) { powerSaveBlocker.stop(awake); awake = null }
       throw err
     }
   }
@@ -278,6 +304,8 @@ export function registerHomapod(deps: {
         wav = join(hp, base + '.wav')
         await ff(['-i', t.raw, '-map', '0:a:0', '-af', 'aresample=async=1:first_pts=0', '-ac', '1', '-ar', '48000', '-c:a', 'pcm_s16le', wav])
       }
+      // her camera's big capture file goes as soon as it is converted, so saving never needs two copies of it at once
+      if (t.kind !== 'guest') rmSync(t.raw, { force: true })
       made.push({ key: t.key, kind: t.kind, sid: t.sid, label, video: video ? `homapod/${basename(video)}` : null, wav: wav ? `homapod/${basename(wav)}` : null,
                   start: 0, end: t.t1 ? (t.t1 - t.t0) / 1000 : null, width: t.width, height: t.height, _t0: t.t0 })
     }
@@ -330,6 +358,53 @@ export function registerHomapod(deps: {
     const p = deps.loadProject(out); if (!p) throw new Error('The project could not be opened.')
     return p
   }
+
+  // ---- a HomaPod cut off mid-recording (crash, forced quit, power loss) is saved the next time HomaCapture opens --------
+  // Its capture files are already on disk (written every second); each track's start comes from when its file was made.
+  async function recoverUnfinished() {
+    if (phase === 'recording' || phase === 'saving') return
+    let dirs: string[] = []
+    try { dirs = readdirSync(deps.recordings).filter((d) => d.startsWith('homapod-') && (!test || d.includes('hptest'))).map((d) => join(deps.recordings, d)) } catch { return }   // tests only ever touch their own
+    const probeBin = (deps.ffmpeg() ?? 'ffmpeg').replace(/ffmpeg$/, 'ffprobe')
+    const knownLabel = (sid: string) => {   // the guest's name from another HomaPod with the same guest
+      for (const d of dirs) { try { const f = JSON.parse(readFileSync(join(d, 'homapod.json'), 'utf8')) as HomapodFile; const t = f.tracks.find((x) => x.sid === sid); if (t) return t.label } catch { /* none */ } }
+      return null
+    }
+    for (const d of dirs) {
+      const raw = join(d, 'homapod', 'raw')
+      if (existsSync(join(d, 'homapod.json')) || !existsSync(raw)) continue
+      const files = readdirSync(raw).filter((f) => /\.(mp4|webm)$/.test(f) && statSync(join(raw, f)).size > 0)
+      if (!files.length) continue
+      if (files.some((f) => Date.now() - statSync(join(raw, f)).mtimeMs < 60000)) continue   // still being written: leave it
+      phase = 'saving'; message = 'Saving a HomaPod that was cut off…'; send()
+      let session: { room?: string; mode?: 'here' | 'chrome' } = {}
+      try { session = JSON.parse(readFileSync(join(d, 'homapod', 'session.json'), 'utf8')) } catch { /* defaults */ }
+      const keep = { room, mode, tracks, labels: { ...labels } }
+      tracks = new Map()
+      for (const f of files) {
+        const key = f.replace(/\.(mp4|webm)$/, ''), st = statSync(join(raw, f))
+        const kind: Track['kind'] = key.startsWith('guest') ? 'guest' : key === 'host-mic' ? 'host-mic' : 'host-camera'
+        const sid = kind === 'guest' ? key.replace(/^guest-/, '').replace(/-\d+$/, '') : null
+        let info = { v: false, a: false, w: 0, h: 0 }
+        try {
+          const out = await new Promise<string>((res) => { const p = spawn(probeBin, ['-v', 'error', '-show_entries', 'stream=codec_type,width,height', '-of', 'json', join(raw, f)]); let o = ''; p.stdout.on('data', (x) => { o += x }); p.on('close', () => res(o)) })
+          const ss = (JSON.parse(out).streams ?? []) as { codec_type: string; width?: number; height?: number }[]
+          const vs = ss.find((x) => x.codec_type === 'video')
+          info = { v: !!vs, a: ss.some((x) => x.codec_type === 'audio'), w: vs?.width ?? 0, h: vs?.height ?? 0 }
+        } catch { /* unreadable: skipped below */ }
+        if (!info.v && !info.a) continue
+        if (sid) { const l = knownLabel(sid); if (l) labels[sid] = l; if (!maxSize[sid]) maxSize[sid] = { w: Math.max(info.w, 1280), h: Math.max(info.h, 720) } }
+        tracks.set(key, { key, kind, sid, mime: f.endsWith('.webm') ? 'video/webm' : 'video/mp4', t0: st.birthtimeMs || st.ctimeMs, t1: st.mtimeMs,
+          width: info.w || null, height: info.h || null, hasVideo: info.v, hasAudio: info.a, raw: join(raw, f), out: null as unknown as WriteStream, bytes: st.size })
+      }
+      room = session.room ?? room; mode = session.mode ?? mode
+      try { const p = await finalize(d); saved = p.dir; message = 'A HomaPod that was cut off has been saved.' }
+      catch (err) { message = `A HomaPod that was cut off could not be saved yet: ${(err as Error).message}` }
+      room = keep.room; mode = keep.mode; tracks = keep.tracks
+      phase = room ? 'ready' : 'off'; send()
+    }
+  }
+  setTimeout(() => { void recoverUnfinished() }, test ? 1000 : 4000)
 
   // ---- phone 4K files, lined up by sound ------------------------------------------------------------------------------
   /** Who is talking when (talk.json), measured once per project and again after the tracks change. */

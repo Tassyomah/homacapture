@@ -212,3 +212,36 @@ export async function homapodQuit(win: BrowserWindow) {
   app.quit()
   setTimeout(() => { console.log('HPTEST ' + JSON.stringify({ step: 'quit-blocked' })); app.exit(3) }, 8000)
 }
+
+/** NARRATE_TEST_HOMAPOD=cutoff: record with a guest, then die without saving (like a crash or a forced quit). */
+export async function homapodCutoff(win: BrowserWindow) {
+  const js = <T,>(code: string) => win.webContents.executeJavaScript(code) as Promise<T>
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms))
+  if (win.webContents.isLoading()) await new Promise<void>((r) => win.webContents.once('did-finish-load', () => r()))
+  const room = 'hptest' + Math.random().toString(36).slice(2, 8)
+  const gs = session.fromPartition('hptest-guest'); gs.setPermissionRequestHandler((_w, _p, cb) => cb(true))
+  const guest = new BrowserWindow({ show: false, webPreferences: { partition: 'hptest-guest', backgroundThrottling: false } })
+  guest.webContents.setAudioMuted(true)
+  await guest.loadURL(guestLink(room, 'Cutoff Guest') + '&autostart')
+  await js(`window.narrate.homapodPrepare({ room: '${room}', guest: '', host: 'Tassy', mode: 'chrome' })`)
+  for (let i = 0; i < 30 && !(await js<{ guests: unknown[] }>('window.narrate.homapodStatus()')).guests.length; i++) await wait(1000)
+  await js(`window.narrate.homapodRecord({ micLabel: 'default', camLabel: 'default', headphones: true })`)
+  await wait(12000)
+  // quitting while recording must be refused
+  app.quit(); await wait(2000)
+  console.log('HPTEST ' + JSON.stringify({ step: 'quit-refused', stillRecording: (await js<{ phase: string }>('window.narrate.homapodStatus()')).phase === 'recording' }))
+  console.log('HPTEST ' + JSON.stringify({ step: 'cut-off', room }))
+  app.exit(9)   // die without saving
+}
+
+/** NARRATE_TEST_HOMAPOD=recover: start up and let the cut-off HomaPod be saved; report what it made. */
+export async function homapodRecover(win: BrowserWindow, hp: { status: () => { phase: string; saved: string | null; message: string | null } }) {
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms))
+  await wait(3000)
+  for (let i = 0; i < 120 && hp.status().phase === 'saving'; i++) await wait(1000)
+  const s = hp.status()
+  const out: Record<string, unknown> = { step: 'recovered', message: s.message, saved: s.saved }
+  if (s.saved) { const f = JSON.parse(readFileSync(join(s.saved, 'homapod.json'), 'utf8')) as { tracks: { label: string; kind: string; video: string | null; width: number | null; height: number | null; end: number | null }[] }; out.tracks = f.tracks.map((t) => [t.label, t.kind, t.video, t.width, t.height, t.end]) }
+  console.log('HPTEST ' + JSON.stringify(out))
+  void win; app.exit(0)
+}
