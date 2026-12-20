@@ -153,3 +153,8 @@ Tassy: "the script editor is not detailed enough… it has to be granular… I n
 - A new recording can start while the last one saves; Quit is refused while recording/saving; the Mac is kept awake while recording; low-space warning, auto-save under 3 GB free; cut-off HomaPods are saved on the next start (TODO: that recovery must not block a new call); unusable parts are skipped and nothing is deleted unless it converted.
 - Call quality: links carry quality=0, totalroombitrate=6000, roombitrate=6000, scale=100 (VDO.Ninja rooms otherwise cap each viewer at 500 kbps and shrink video to the tile); the call opens on her laptop camera (vd=), iPhone cameras/mics are left out.
 - Windows: narrate_win.py gained the align and talk commands; phone links fall back to hard links.
+
+## 2026-12-20 · Recovering a cut-off HomaPod never blocks a new call
+- Before: `recoverUnfinished()` set the phase to "saving" and swapped the live track list while it rebuilt a cut-off HomaPod, so Start/Join were refused for minutes (it blocked Tassy's batch 2 restart on 19 Dec).
+- Now it runs as a background save job like Stop's: its own track list, labels and sizes; it never touches phase, room, mode or the live tracks; it counts in `savingJobs` (Quit waits for it) and waits between HomaPods while one is recording. It skips the folder being recorded.
+- Test (`NARRATE_TEST_HOMAPOD=cutoff`, then `=recover`): while the cut-off one was saving, a new call joined (`ready`) and recorded (`recording`); both HomaPods saved (cut-off: guest 1280×720 + host 1920×1080).

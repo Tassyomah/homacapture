@@ -234,16 +234,35 @@ export async function homapodCutoff(win: BrowserWindow) {
   app.exit(9)   // die without saving
 }
 
-/** NARRATE_TEST_HOMAPOD=recover: start up and let the cut-off HomaPod be saved; report what it made. */
+/** NARRATE_TEST_HOMAPOD=recover: start up and let the cut-off HomaPod be saved; report what it made. While it is being
+ *  saved, a new call must start and record (Tassy, 2026-12-19: recovery once blocked her next call). */
 export async function homapodRecover(win: BrowserWindow, hp: { status: () => { phase: string; saved: string | null; message: string | null } }) {
+  const js = <T,>(code: string) => win.webContents.executeJavaScript(code) as Promise<T>
   const wait = (ms: number) => new Promise((r) => setTimeout(r, ms))
-  await wait(3000)
-  for (let i = 0; i < 120 && hp.status().phase === 'saving'; i++) await wait(1000)
+  const say = (o: unknown) => console.log('HPTEST ' + JSON.stringify(o))
+  if (win.webContents.isLoading()) await new Promise<void>((r) => win.webContents.once('did-finish-load', () => r()))
+  for (let i = 0; i < 30 && !/cut off/.test(hp.status().message ?? ''); i++) await wait(500)
+  const during = hp.status()
+  say({ step: 'recovery-started', message: during.message, phase: during.phase })
+  // start a new call and record while the old one is still being saved
+  const room = 'hptest' + Math.random().toString(36).slice(2, 8)
+  await js(`window.narrate.homapodPrepare({ room: '${room}', guest: '', host: 'Tassy', mode: 'chrome' })`)
+  const prepared = hp.status().phase
+  await js(`window.narrate.homapodRecord({ micLabel: 'default', camLabel: 'default', headphones: true })`)
+  await wait(1500)
+  const recPhase = hp.status().phase
+  const stillSavingOld = /cut off/.test(hp.status().message ?? '') || !hp.status().saved
+  say({ step: 'new-call-during-recovery', prepared, recording: recPhase === 'recording', oldStillSaving: stillSavingOld })
+  await wait(6000)
+  await js('window.narrate.homapodStop()').catch(() => {})
+  for (let i = 0; i < 240 && hp.status().phase !== 'ready'; i++) await wait(500)
+  for (let i = 0; i < 240 && !/has been saved|could not be saved/.test(hp.status().message ?? '') && !(hp.status().saved ?? '').length; i++) await wait(1000)
+  await wait(8000)
   const s = hp.status()
   const out: Record<string, unknown> = { step: 'recovered', message: s.message, saved: s.saved }
   if (s.saved) { const f = JSON.parse(readFileSync(join(s.saved, 'homapod.json'), 'utf8')) as { tracks: { label: string; kind: string; video: string | null; width: number | null; height: number | null; end: number | null }[] }; out.tracks = f.tracks.map((t) => [t.label, t.kind, t.video, t.width, t.height, t.end]) }
-  console.log('HPTEST ' + JSON.stringify(out))
-  void win; app.exit(0)
+  say(out)
+  app.exit(0)
 }
 
 /** NARRATE_TEST_HOMAPOD=crash: the recorder crashes mid-recording; it must restart, keep recording, and save one continuous HomaPod. */

@@ -454,8 +454,12 @@ export function registerHomapod(deps: {
 
   // ---- a HomaPod cut off mid-recording (crash, forced quit, power loss) is saved the next time HomaCapture opens --------
   // Its capture files are already on disk (written every second); each track's start comes from when its file was made.
+  // Runs as a background save job like stopRecording's (Tassy, 2026-12-19: recovery once blocked her from starting the
+  // next call). It never touches phase, room, mode or the live track list, so Start/Join work the whole time; it only
+  // counts in savingJobs (Quit waits for it) and waits between HomaPods while one is being recorded.
+  let recovering = false
   async function recoverUnfinished() {
-    if (phase === 'recording' || phase === 'saving' || savingJobs > 0) return
+    if (recovering) return
     let dirs: string[] = []
     try { dirs = readdirSync(deps.recordings).filter((d) => d.startsWith('homapod-') && (!test || d.includes('hptest'))).map((d) => join(deps.recordings, d)) } catch { return }   // tests only ever touch their own
     const probeBin = (deps.ffmpeg() ?? 'ffmpeg').replace(/ffmpeg$/, 'ffprobe')
@@ -463,38 +467,46 @@ export function registerHomapod(deps: {
       for (const d of dirs) { try { const f = JSON.parse(readFileSync(join(d, 'homapod.json'), 'utf8')) as HomapodFile; const t = f.tracks.find((x) => x.sid === sid); if (t) return t.label } catch { /* none */ } }
       return null
     }
-    for (const d of dirs) {
-      const raw = join(d, 'homapod', 'raw')
-      if (existsSync(join(d, 'homapod.json')) || !existsSync(raw)) continue
-      const files = readdirSync(raw).filter((f) => /\.(mp4|webm)$/.test(f) && statSync(join(raw, f)).size > 0)
-      if (!files.length) continue
-      if (files.some((f) => Date.now() - statSync(join(raw, f)).mtimeMs < 60000)) continue   // still being written: leave it
-      phase = 'saving'; message = 'Saving a HomaPod that was cut off…'; send()
-      let session: { room?: string; mode?: 'here' | 'chrome' } = {}
-      try { session = JSON.parse(readFileSync(join(d, 'homapod', 'session.json'), 'utf8')) } catch { /* defaults */ }
-      const keep = { room, mode, tracks, labels: { ...labels } }
-      tracks = new Map()
-      for (const f of files) {
-        const key = f.replace(/\.(mp4|webm)$/, ''), st = statSync(join(raw, f))
-        const kind: Track['kind'] = key.startsWith('guest') ? 'guest' : key === 'host-mic' ? 'host-mic' : 'host-camera'
-        const sid = kind === 'guest' ? key.replace(/^guest-/, '').replace(/-\d+$/, '') : null
-        let info = { v: false, a: false, w: 0, h: 0 }
+    const tell = (m: string) => { if (!isRec()) { message = m; send() } }
+    recovering = true; savingJobs++
+    try {
+      for (const d of dirs) {
+        if (d === dir) continue   // the HomaPod being recorded right now
+        const raw = join(d, 'homapod', 'raw')
+        if (existsSync(join(d, 'homapod.json')) || !existsSync(raw)) continue
+        const files = readdirSync(raw).filter((f) => /\.(mp4|webm)$/.test(f) && statSync(join(raw, f)).size > 0)
+        if (!files.length) continue
+        if (files.some((f) => Date.now() - statSync(join(raw, f)).mtimeMs < 60000)) continue   // still being written: leave it
+        while (isRec()) await new Promise((r) => setTimeout(r, 5000))   // keep the Mac free for the live call
+        tell('Saving a HomaPod that was cut off, in the background. You can record meanwhile.')
+        let session: { room?: string; mode?: 'here' | 'chrome' } = {}
+        try { session = JSON.parse(readFileSync(join(d, 'homapod', 'session.json'), 'utf8')) } catch { /* defaults */ }
+        const found = new Map<string, Track>(), lab: Record<string, string> = { ...labels }, big: Record<string, { w: number; h: number }> = { ...maxSize }
+        for (const f of files) {
+          const key = f.replace(/\.(mp4|webm)$/, ''), st = statSync(join(raw, f))
+          const kind: Track['kind'] = key.startsWith('guest') ? 'guest' : key === 'host-mic' ? 'host-mic' : 'host-camera'
+          const sid = kind === 'guest' ? key.replace(/^guest-/, '').replace(/-\d+$/, '') : null
+          let info = { v: false, a: false, w: 0, h: 0 }
+          try {
+            const out = await new Promise<string>((res) => { const p = spawn(probeBin, ['-v', 'error', '-show_entries', 'stream=codec_type,width,height', '-of', 'json', join(raw, f)]); let o = ''; p.stdout.on('data', (x) => { o += x }); p.on('close', () => res(o)); p.on('error', () => res('')) })
+            const ss = (JSON.parse(out).streams ?? []) as { codec_type: string; width?: number; height?: number }[]
+            const vs = ss.find((x) => x.codec_type === 'video')
+            info = { v: !!vs, a: ss.some((x) => x.codec_type === 'audio'), w: vs?.width ?? 0, h: vs?.height ?? 0 }
+          } catch { /* unreadable: skipped below */ }
+          if (!info.v && !info.a) continue
+          if (sid) { const l = knownLabel(sid); if (l) lab[sid] = l; if (!big[sid]) big[sid] = { w: Math.max(info.w, 1280), h: Math.max(info.h, 720) } }
+          found.set(key, { key, kind, sid, mime: f.endsWith('.webm') ? 'video/webm' : 'video/mp4', t0: st.birthtimeMs || st.ctimeMs, t1: st.mtimeMs,
+            width: info.w || null, height: info.h || null, hasVideo: info.v, hasAudio: info.a, raw: join(raw, f), out: null as unknown as WriteStream, bytes: st.size })
+        }
+        if (!found.size) continue
         try {
-          const out = await new Promise<string>((res) => { const p = spawn(probeBin, ['-v', 'error', '-show_entries', 'stream=codec_type,width,height', '-of', 'json', join(raw, f)]); let o = ''; p.stdout.on('data', (x) => { o += x }); p.on('close', () => res(o)) })
-          const ss = (JSON.parse(out).streams ?? []) as { codec_type: string; width?: number; height?: number }[]
-          const vs = ss.find((x) => x.codec_type === 'video')
-          info = { v: !!vs, a: ss.some((x) => x.codec_type === 'audio'), w: vs?.width ?? 0, h: vs?.height ?? 0 }
-        } catch { /* unreadable: skipped below */ }
-        if (!info.v && !info.a) continue
-        if (sid) { const l = knownLabel(sid); if (l) labels[sid] = l; if (!maxSize[sid]) maxSize[sid] = { w: Math.max(info.w, 1280), h: Math.max(info.h, 720) } }
-        tracks.set(key, { key, kind, sid, mime: f.endsWith('.webm') ? 'video/webm' : 'video/mp4', t0: st.birthtimeMs || st.ctimeMs, t1: st.mtimeMs,
-          width: info.w || null, height: info.h || null, hasVideo: info.v, hasAudio: info.a, raw: join(raw, f), out: null as unknown as WriteStream, bytes: st.size })
+          const p = await finalize(d, { tracks: [...found.values()], labels: lab, maxSize: big, hostName, room: session.room ?? room, mode: session.mode ?? mode })
+          saved = p.dir; tell('A HomaPod that was cut off has been saved.')
+        } catch (err) { tell(`A HomaPod that was cut off could not be saved yet: ${(err as Error).message}`) }
       }
-      room = session.room ?? room; mode = session.mode ?? mode
-      try { const p = await finalize(d, { tracks: [...tracks.values()], labels: { ...labels }, maxSize: { ...maxSize }, hostName, room: session.room ?? room, mode: session.mode ?? mode }); saved = p.dir; message = 'A HomaPod that was cut off has been saved.' }
-      catch (err) { message = `A HomaPod that was cut off could not be saved yet: ${(err as Error).message}` }
-      room = keep.room; mode = keep.mode; tracks = keep.tracks
-      phase = room ? 'ready' : 'off'; send()
+    } finally {
+      recovering = false; savingJobs--; send()
+      if (quitAfterSave && savingJobs === 0 && !isRec()) setTimeout(() => app.quit(), 500)
     }
   }
   setTimeout(() => { void recoverUnfinished() }, test ? 1000 : 4000)
