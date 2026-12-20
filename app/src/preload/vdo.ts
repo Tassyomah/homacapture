@@ -8,7 +8,7 @@
 import { ipcRenderer } from 'electron'
 
 type Opts = { hostSid: string; micLabel: string | null; camLabel: string | null; headphones: boolean }
-type Rec = { mr: MediaRecorder; key: string; sig: string; done: Promise<void>; stream: MediaStream; base: string; part: number; kind: 'guest' | 'host-camera' | 'host-mic'; sid: string | null; bitrate: number; t0: number; bytes: number; next?: Rec }
+type Rec = { mr: MediaRecorder; key: string; sig: string; done: Promise<void>; stream: MediaStream; base: string; part: number; kind: 'guest' | 'host-camera' | 'host-mic'; sid: string | null; bitrate: number; t0: number; bytes: number; next?: Rec; muted?: boolean }
 
 /** One recorder per guest. VDO.Ninja swaps a guest's tracks mid-call (quality changes, reconnects); MediaRecorder can't
  *  follow a changed track set, so a new set of live tracks closes the old file and starts the next segment. */
@@ -42,7 +42,7 @@ function record(stream: MediaStream, key: string, kind: 'guest' | 'host-camera' 
                                       hasVideo: video, hasAudio: stream.getAudioTracks().length > 0 })
   let pending = Promise.resolve()
   mr.ondataavailable = (e) => {
-    if (!e.data.size) return
+    if (!e.data.size || r.muted) return
     r.bytes += e.data.size
     pending = pending.then(async () => ipcRenderer.send('homapod:chunk', key, new Uint8Array(await e.data.arrayBuffer())))
   }
@@ -136,3 +136,13 @@ async function stop() {
 
 ipcRenderer.on('homapod:start', (_e, o: Opts) => { void start(o) })
 ipcRenderer.on('homapod:stop', () => { void stop() })
+// tests only: the guest's recorder keeps running but nothing reaches HomaCapture (the silent failure the watchdog catches)
+ipcRenderer.on('homapod:testMuteGuest', () => { if (process.env.NARRATE_TEST_HOMAPOD) for (const r of all) if (r.kind === 'guest') r.muted = true })
+// the main process saw nothing arriving from this guest for 8 s: close their file and start a fresh one on their stream
+ipcRenderer.on('homapod:restartGuest', (_e, sid: string) => {
+  if (!running) return
+  const cur = bySid.get(sid)
+  if (cur && cur.mr.state !== 'inactive') { try { cur.mr.stop() } catch { /* already stopped */ } }
+  bySid.delete(sid)
+  scanGuests()
+})

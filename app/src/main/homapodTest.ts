@@ -265,6 +265,42 @@ export async function homapodRecover(win: BrowserWindow, hp: { status: () => { p
   app.exit(0)
 }
 
+/** NARRATE_TEST_HOMAPOD=guestwatch: the guest's video stops reaching the recording mid-call (Clinton James, 19 Dec: his
+ *  camera was missing for 22 min). The watchdog must name him on the card, restart his recording by itself, and the saved
+ *  HomaPod must have his video to the end. */
+export async function homapodGuestWatch(win: BrowserWindow, hp: { muteGuest: () => void; status: () => { phase: string; guestStalled?: string[]; tracks: { key: string; bytes: number }[] } }, ffmpeg: string) {
+  const js = <T,>(code: string) => win.webContents.executeJavaScript(code) as Promise<T>
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms))
+  const say = (o: unknown) => console.log('HPTEST ' + JSON.stringify(o))
+  try {
+    if (win.webContents.isLoading()) await new Promise<void>((r) => win.webContents.once('did-finish-load', () => r()))
+    const room = 'hptest' + Math.random().toString(36).slice(2, 8)
+    const gs = session.fromPartition('hptest-guest'); gs.setPermissionRequestHandler((_w, _p, cb) => cb(true))
+    const guest = new BrowserWindow({ show: false, webPreferences: { partition: 'hptest-guest', backgroundThrottling: false } })
+    guest.webContents.setAudioMuted(true)
+    await guest.loadURL(guestLink(room, 'Watch Guest') + '&autostart')
+    await js(`window.narrate.homapodPrepare({ room: '${room}', guest: '', host: 'Tassy', mode: 'chrome' })`)
+    for (let i = 0; i < 30 && !(await js<{ guests: unknown[] }>('window.narrate.homapodStatus()')).guests.length; i++) await wait(1000)
+    await js(`window.narrate.homapodRecord({ micLabel: 'default', camLabel: 'default', headphones: true })`)
+    await wait(10000)
+    hp.muteGuest(); const mutedAt = Date.now()
+    say({ step: 'guest-muted' })
+    let alarm: string[] | undefined, alarmAt = 0
+    for (let i = 0; i < 40; i++) { await wait(500); const s = hp.status(); if (s.guestStalled?.length) { alarm = s.guestStalled; alarmAt = Date.now(); break } }
+    say({ step: 'card-alarm', names: alarm, afterSec: alarm ? +((alarmAt - mutedAt) / 1000).toFixed(1) : null })
+    let cleared = 0
+    for (let i = 0; i < 40; i++) { await wait(500); if (!hp.status().guestStalled?.length) { cleared = Date.now(); break } }
+    say({ step: 'restarted', alarmGoneAfterSec: cleared ? +((cleared - mutedAt) / 1000).toFixed(1) : null, tracks: hp.status().tracks.map((t) => [t.key, t.bytes]) })
+    await wait(10000)
+    const p = await js<{ dir: string } | null>('window.narrate.homapodStop()')
+    if (!p) throw new Error('no project')
+    const f = JSON.parse(readFileSync(join(p.dir, 'homapod.json'), 'utf8')) as { tracks: { label: string; kind: string; video: string | null; start: number; end: number | null }[] }
+    say({ step: 'saved', dir: p.dir, tracks: f.tracks.map((t) => [t.label, t.kind, t.video, +t.start.toFixed(1), t.end && +t.end.toFixed(1)]) })
+    guest.destroy()
+  } catch (e) { say({ step: 'error', message: (e as Error).message }) }
+  void ffmpeg; app.exit(0)
+}
+
 /** NARRATE_TEST_HOMAPOD=crash: the recorder crashes mid-recording; it must restart, keep recording, and save one continuous HomaPod. */
 export async function homapodCrash(win: BrowserWindow, hp: { crashRecorder: () => void; status: () => { phase: string; stalled?: boolean; message: string | null } }, ffmpeg: string) {
   const js = <T,>(code: string) => win.webContents.executeJavaScript(code) as Promise<T>

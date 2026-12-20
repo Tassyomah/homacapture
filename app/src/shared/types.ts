@@ -398,6 +398,8 @@ export interface HomapodStatus {
   hostInCall: boolean
   /** recording, but nothing has arrived for 6 s: something is wrong */
   stalled?: boolean
+  /** guests in the call whose video has not reached the recording for 8 s (it is being restarted) */
+  guestStalled?: string[]
   tracks: { key: string; kind: HomapodTrack['kind']; label: string; bytes: number }[]
 }
 export interface HomapodTrack {

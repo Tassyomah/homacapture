@@ -158,3 +158,10 @@ Tassy: "the script editor is not detailed enough… it has to be granular… I n
 - Before: `recoverUnfinished()` set the phase to "saving" and swapped the live track list while it rebuilt a cut-off HomaPod, so Start/Join were refused for minutes (it blocked Tassy's batch 2 restart on 19 Dec).
 - Now it runs as a background save job like Stop's: its own track list, labels and sizes; it never touches phase, room, mode or the live tracks; it counts in `savingJobs` (Quit waits for it) and waits between HomaPods while one is recording. It skips the folder being recorded.
 - Test (`NARRATE_TEST_HOMAPOD=cutoff`, then `=recover`): while the cut-off one was saving, a new call joined (`ready`) and recorded (`recording`); both HomaPods saved (cut-off: guest 1280×720 + host 1920×1080).
+
+## 2026-12-20 · Guest watchdog: a guest's video can never go missing unnoticed
+- Tassy: "You have to make sure that this never happens again with any guest" (Clinton James's camera was missing from 14:12 to 36:52 on 19 Dec: the 4 GB recorder crash, then the cut-off recovery blocked restarting).
+- Those two causes are fixed (10-min parts; recovery in the background). New third layer: the old alarm only fired when NOTHING arrived, so one guest's video stopping while hers kept going went unseen.
+- Now every guest in the call (with a picture) must keep growing their recording. Nothing for 8 s → their recording is restarted on its own (new part, joined on save) and the card says "<name>: video not arriving. Restarting it…" in red until it flows again.
+- Test `NARRATE_TEST_HOMAPOD=guestwatch` (guest's recorder silenced mid-call): card named the guest after 7.6 s, restarted and cleared after 8.6 s, saved guest video runs to the end (28.5 s vs host 28.4 s). crash and auto tests re-run: unchanged.
+- HomaPods list shows each guest once and counts only picture tracks (a joined guest's later parts stay as sound-only entries).

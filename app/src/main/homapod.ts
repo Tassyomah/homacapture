@@ -76,6 +76,7 @@ export function registerHomapod(deps: {
 
   const status = (): HomapodStatus => ({ phase, room, mode, guests, since: startedAt || null, dir, message, saved, auto: autoRecord, hostInCall,
     stalled: phase === 'recording' && Date.now() - lastData > 6000,
+    guestStalled: phase === 'recording' ? stalledGuests().map((g) => g.label) : [],
     guestLink: room ? guestLink(room, guestName) : '', hostLink: room ? hostLink(room, hostName) : '',
     tracks: [...tracks.values()].map((t) => ({ key: t.key, kind: t.kind, label: t.sid ? labels[t.sid] ?? t.sid : t.kind === 'host-mic' ? 'Your mic' : 'Your camera', bytes: t.bytes })) })
   const send = () => { const st = status(); deps.main()?.webContents.send('homapod:status', st); if (bar && !bar.isDestroyed()) bar.webContents.send('homapod:status', st) }
@@ -159,6 +160,7 @@ export function registerHomapod(deps: {
           else if (!hostGoneAt) hostGoneAt = Date.now()
           else if (Date.now() - hostGoneAt > 10000) { hostGoneAt = 0; void stopRecording().catch(() => {}) }
         }
+        watchGuests()
         send()
       } catch { /* page reloading */ }
     }, 1500)
@@ -224,6 +226,20 @@ export function registerHomapod(deps: {
   const renamed = new Map<string, string>()   // recorder's name → this recording's file name, after a restart
   let liveOpts: RecOpts | null = null   // the options of the recording in progress, to pick it up again after a crash
   let lastData = 0                       // when the last piece of video/sound arrived
+  // Guest watchdog (Tassy, 2026-12-20: "make sure that this never happens again with any guest", after Clinton's camera
+  // went missing for 22 min). Every guest who is in the call must have a recording that keeps growing. If one gets
+  // nothing for 8 s, their recording is restarted at once (a new part, joined on save) and the card names them in red.
+  const lastBySid = new Map<string, number>(), seenSid = new Map<string, number>(), kickedAt = new Map<string, number>()
+  const stalledGuests = () => guests.filter((g) => g.width > 0 && Date.now() - Math.max(lastBySid.get(g.sid) ?? 0, seenSid.get(g.sid) ?? 0, startedAt) > 8000)
+  function watchGuests() {
+    if (phase !== 'recording') return
+    for (const g of guests) if (!seenSid.has(g.sid)) seenSid.set(g.sid, Date.now())
+    for (const g of stalledGuests()) {
+      if (Date.now() - (kickedAt.get(g.sid) ?? 0) < 10000) continue
+      kickedAt.set(g.sid, Date.now())
+      recWin?.webContents.send('homapod:restartGuest', g.sid)
+    }
+  }
   async function startRecording(o: RecOpts) {
     if (phase === 'recording' || phase === 'saving') return status()
     liveOpts = o; lastData = Date.now()
@@ -231,7 +247,7 @@ export function registerHomapod(deps: {
     const stamp = new Date().toISOString().replace(/[:T]/g, '-').slice(0, 16)
     dir = join(deps.recordings, `homapod-${room}-${stamp}`)
     mkdirSync(join(dir, 'homapod', 'raw'), { recursive: true })
-    tracks = new Map(); renamed.clear(); startedAt = Date.now(); phase = 'recording'; message = null; saved = null
+    tracks = new Map(); renamed.clear(); lastBySid.clear(); seenSid.clear(); kickedAt.clear(); startedAt = Date.now(); phase = 'recording'; message = null; saved = null
     // the Mac must not sleep mid-call (a sleeping Mac stops the camera and the call)
     if (awake === null) awake = powerSaveBlocker.start('prevent-display-sleep')
     // space: warn under 20 GB free; under 3 GB it stops and saves by itself, so nothing is lost to a full disk
@@ -261,6 +277,7 @@ export function registerHomapod(deps: {
     if (!fromRec(e)) return
     const t = tracks.get(renamed.get(key) ?? key); if (!t) return
     t.out.write(Buffer.from(buf)); t.bytes += buf.byteLength; lastData = Date.now()
+    if (t.sid && t.hasVideo) lastBySid.set(t.sid, lastData)
   })
   ipcMain.on('homapod:trackEnd', (e, key: string, at: number) => { if (fromRec(e)) { const t = tracks.get(key); if (t) t.t1 = at } })
   ipcMain.on('homapod:error', (e, msg: string) => { if (fromRec(e)) { message = msg; send() } })
@@ -557,6 +574,8 @@ export function registerHomapod(deps: {
     status: () => status(),
     /** tests only: crash the hidden recorder, like the 12:03 crash */
     crashRecorder: () => { recWin?.webContents.forcefullyCrashRenderer() },
+    /** tests only: the guest's recorder goes silent (nothing arrives) while the call carries on */
+    muteGuest: () => { recWin?.webContents.send('homapod:testMuteGuest') },
     /** tests only: swap a guest's tracks the way VDO.Ninja does on a quality change, to prove the recorder follows it */
     testSwap: (): Promise<boolean> => recWin ? recWin.webContents.executeJavaScript(
       `(() => { const v = document.querySelector('video[data-sid]'); if (!v || !v.srcObject) return false; v.srcObject = new MediaStream(v.srcObject.getTracks().map(t => t.clone())); return true })()`) : Promise.resolve(false),

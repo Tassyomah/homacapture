@@ -152,8 +152,8 @@ export function HomaPod({ projects, onOpen, onChanged }: { projects: Project[]; 
         <div className="hp-pods">{pods.map((p) => {
           const f = files[p.dir]
           return <div className="hp-pod" key={p.dir}>
-            <div className="hp-pod-main"><b>{f?.tracks.filter((t) => t.kind === 'guest').map((t) => t.label).join(', ') || p.name}</b>
-              <span>{new Date(f?.startedAt ?? p.createdAt).toLocaleString()} · {f?.tracks.length ?? 0} tracks{f?.phones.length ? ` · ${f.phones.length} phone video${f.phones.length > 1 ? 's' : ''}` : ''}</span>
+            <div className="hp-pod-main"><b>{[...new Set(f?.tracks.filter((t) => t.kind === 'guest').map((t) => t.label))].join(', ') || p.name}</b>
+              <span>{new Date(f?.startedAt ?? p.createdAt).toLocaleString()} · {f?.tracks.filter((t) => t.video).length ?? 0} tracks{f?.phones.length ? ` · ${f.phones.length} phone video${f.phones.length > 1 ? 's' : ''}` : ''}</span>
               {f?.phones.map((ph) => <span key={ph.file} className={`hp-phone${ph.confident ? '' : ' unsure'}`}><IconDeviceMobile size={13} />{ph.file.split('/').pop()}
                 <em>{ph.confident ? `starts at ${ph.start >= 0 ? '' : '−'}${mmss(Math.abs(ph.start))} · matched to ${ph.matchedTo}` : 'could not match it by sound'}</em></span>)}</div>
             <button disabled={!f || lining === p.dir} onClick={() => void addPhone(p.dir)}><IconDeviceMobile size={15} />{lining === p.dir ? (st?.message ?? 'Lining up…') : 'Add phone videos'}</button>
